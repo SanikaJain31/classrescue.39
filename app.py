@@ -1,4 +1,4 @@
-import os, re, json, copy, itertools, urllib.request
+import os, re, json, copy, itertools, urllib.request, csv, io, math
 from flask import Flask, request, jsonify, Response
 
 SLOTS = {10: "10–11", 11: "11–12", 12: "12–1"}
@@ -54,6 +54,8 @@ def cost(l, o):
 def solve(lessons, down):
     bad = [l for l in lessons if l["status"] == "unfixed" or not valid(l, down)]
     good = [l for l in lessons if l not in bad]
+    if math.prod(len(options(l, down)) + 1 for l in bad) > 200000:
+        raise OverflowError
     best = None
     for combo in itertools.product(*[options(l, down) + [None] for l in bad]):
         new = [dict(l, slot=o[0], faculty=o[1], room=o[2], status="changed") if o else dict(l, status="unfixed")
@@ -92,14 +94,14 @@ def hour(x):
 def rules(msg):
     m = msg.lower()
     found = [t for t in TEACHERS if t.lower() in m]
-    found += [r for r in ROOMS if re.search(rf"\b(room\s*)?{r.lower().replace(' ', r'\s*')}\b", m)]
+    found += [r for r in ROOMS if re.search(rf"\b(room\s*)?{re.escape(r.lower())}\b", m)]
     if len(found) != 1:
         return dict(question="Which one teacher or room is unavailable? (one per message)")
     if not re.search(r"leave|absent|down|not (be |)(there|available|coming)|won'?t|unavailable|busy|needed|nahi|band|kharab|sick", m):
         return dict(question=f"What happened to {found[0]}? Is it unavailable?")
     rest = re.sub(r"lab\s*\d|room\s*\d+|\b30\d\b", "", m)
     t = [hour(x) for x in re.findall(r"\b(1[0-2]|[1-7])(?::00)?\b", rest)]
-    a, b = 10, 13
+    a, b = min(SLOTS), max(SLOTS) + 1
     if len(t) >= 2:
         a, b = t[0], t[1]
     elif t and re.search(r"after|post|from|onwards|ke baad|se\b", rest):
@@ -116,9 +118,9 @@ def ai(msg):
     key = os.getenv("GEMINI_API_KEY")
     if not key:
         return None
-    prompt = (f"Extract a timetable disruption. Teachers: {TEACHERS}. Rooms: {ROOMS}. Day is 10:00-13:00, 24h integers. "
+    prompt = (f"Extract a timetable disruption. Teachers: {TEACHERS}. Rooms: {ROOMS}. Day is {min(SLOTS)}:00-{max(SLOTS) + 1}:00, 24h integers. "
               'Return JSON {"resource":name,"from":int,"to":int} or {"question":"..."} if who/what or time is unclear. '
-              "Never guess. 'today' means 10 to 13. 'after 11' means 11 to 13. Message: " + json.dumps(msg))
+              "Never guess. 'today' means the whole day. 'after 11' means 11 to day end. Message: " + json.dumps(msg))
     model = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
     req = urllib.request.Request(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -153,6 +155,40 @@ def reset():
     S.clear(); S.update(fresh())
     return view()
 
+def label(h):
+    f = lambda x: (x - 1) % 12 + 1
+    return f"{f(h)}–{f(h + 1)}"
+
+@app.post("/upload")
+def upload():
+    global BASE, FREE_T, FREE_R, TEACHERS, ROOMS, SLOTS
+    base, ft, fr, ts, rs, n = [], {}, {}, [], [], 1
+    try:
+        for n, row in enumerate(csv.DictReader(io.StringIO((request.json or {}).get("csv", "").lstrip("\ufeff"))), 2):
+            r = {k.strip().lower(): (v or "").strip() for k, v in row.items()}
+            kind, h = r["type"].lower(), hour(r["time"].split(":")[0])
+            if kind == "class":
+                if not all(r[k] for k in ("class", "subject", "teacher", "room")):
+                    raise ValueError("class, subject, teacher and room are all needed")
+                base.append(dict(id=len(base), slot=h, cls=r["class"], subject=r["subject"], faculty=r["teacher"], room=r["room"], status="ok"))
+                ts.append(r["teacher"]); rs.append(r["room"])
+            elif kind in ("teacher", "room"):
+                if not r[kind]:
+                    raise ValueError(f"{kind} name is missing")
+                (ft if kind == "teacher" else fr).setdefault(r[kind], []).append(h)
+                (ts if kind == "teacher" else rs).append(r[kind])
+            else:
+                raise ValueError("type must be class, teacher or room")
+    except (KeyError, ValueError, AttributeError) as e:
+        return view(question=f"CSV problem in row {n}: {e}")
+    if not base or clashes(base):
+        return view(question="Upload rejected: " + (", ".join(clashes(base)) or "no class rows found"))
+    hours = sorted({l["slot"] for l in base} | {h for v in [*ft.values(), *fr.values()] for h in v})
+    BASE, FREE_T, FREE_R, SLOTS = base, ft, fr, {h: label(h) for h in hours}
+    TEACHERS, ROOMS = list(dict.fromkeys(ts)), list(dict.fromkeys(rs))
+    S.clear(); S.update(fresh())
+    return view(question="College timetable loaded.")
+
 @app.post("/message")
 def message():
     msg = (request.json or {}).get("text", "").strip()
@@ -167,7 +203,11 @@ def message():
         return view(question=p["question"])
     S["pending"] = ""
     S["down"].append(p)
-    bad, new = solve(S["lessons"], S["down"])
+    try:
+        bad, new = solve(S["lessons"], S["down"])
+    except OverflowError:
+        S["down"].pop()
+        return view(question="Too many classes affected at once. Please enter a shorter time range.")
     by = {l["id"]: l for l in new}
     res = [explain(o, by[o["id"]], S["down"]) for o in bad]
     S["lessons"] = new
@@ -177,17 +217,17 @@ def message():
 
 PAGE = r"""<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>ClassRescue</title><style>
-body{font:16px/1.5 system-ui,sans-serif;margin:auto;max-width:900px;padding:16px;background:#f3f7f5;color:#142b25}
+body{font:16px/1.5 system-ui,sans-serif;margin:auto;max-width:900px;padding:16px;background:#fff7ed;color:#3b2314}
 h1{margin:0;font-size:2rem}.box{overflow-x:auto}table{border-collapse:collapse;width:100%;background:#fff}
-td,th{border:1px solid #bdd0c9;padding:8px;text-align:left}.changed{background:#ffe58a}.unfixed{background:#ffc2bd}
+td,th{border:1px solid #ebd5c1;padding:8px;text-align:left}.changed{background:#ffe3a3}.unfixed{background:#f8c4b8}
 s{color:#667}input{width:100%;box-sizing:border-box;padding:12px;font:inherit;margin:12px 0 8px}
-button{padding:9px 16px;font:inherit;background:#14604c;color:#fff;border:0;border-radius:4px}
-pre{white-space:pre-wrap;background:#fff;padding:10px;border-left:4px solid #14604c;font:inherit}#q{font-weight:700;color:#8a3b00}
+button{padding:9px 16px;font:inherit;background:#b4441c;color:#fff;border:0;border-radius:4px}
+pre{white-space:pre-wrap;background:#fff;padding:10px;border-left:4px solid #b4441c;font:inherit}#q{font-weight:700;color:#8a3b00}
 </style><h1>ClassRescue</h1><p>Tell me what went wrong. I fix today's timetable.</p>
 <div class="box"><table id="t"></table></div><p id="c"></p>
 <input id="m" placeholder="Patil sir is on leave after 11" aria-label="What went wrong">
 <button onclick="send()" id="b">Fix timetable</button> <button onclick="call('/reset',{})">Reset day</button>
-<p id="q"></p><div id="log"></div><script>
+<p><label>Use your college timetable (CSV): <input type="file" accept=".csv" onchange="load(this)"></label><br><a download="template.csv" href="data:text/csv,type,time,class,subject,teacher,room%0Aclass,10,SY-A,DSA,Patil,301%0Ateacher,10,,,Joshi,%0Aroom,10,,,,303">Download CSV template</a></p><p id="q"></p><div id="log"></div><script>
 const $=i=>document.getElementById(i),E=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
 function show(d){
  const cell=(l,k,f=x=>x)=>{const o=d.base[l.id][k];return (o!==l[k]?'<s>'+E(f(o))+'</s> ':'')+E(f(l[k]))};
@@ -200,6 +240,7 @@ function show(d){
 }
 async function call(u,body){$('b').disabled=true;try{show(await(await fetch(u,body&&{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})).json())}catch(e){$('q').textContent='Server not reachable. Try again.'}$('b').disabled=false}
 function send(){call('/message',{text:$('m').value});$('m').value=''}
+async function load(i){if(i.files[0])await call('/upload',{csv:await i.files[0].text()});i.value=''}
 $('m').onkeydown=e=>{if(e.key=='Enter')send()};call('/state')
 </script>"""
 
