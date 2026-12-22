@@ -227,6 +227,13 @@ pre{white-space:pre-wrap;background:#fff;padding:10px;border-left:4px solid #b44
 <div class="box"><table id="t"></table></div><p id="c"></p>
 <input id="m" placeholder="Patil sir is on leave after 11" aria-label="What went wrong">
 <button onclick="send()" id="b">Fix timetable</button> <button onclick="call('/reset',{})">Reset day</button>
+<p>Try the demo in order:
+<button onclick="call('/reset',{})">Start over</button>
+<button onclick="call('/message',{text:'Patil sir is on leave after 11'})">1. Teacher leave</button>
+<button onclick="call('/message',{text:'Lab 2 PCs are down today'})">2. Lab failure</button>
+<button onclick="call('/message',{text:'Joshi sir is on leave today'})">3. Earlier fix breaks</button>
+<button onclick="call('/message',{text:'Deshmukh sir is absent today'})">4. No solution</button>
+</p>
 <p><label>Use your college timetable (CSV): <input type="file" accept=".csv" onchange="load(this)"></label><br><a download="template.csv" href="data:text/csv,type,time,class,subject,teacher,room%0Aclass,10,SY-A,DSA,Patil,301%0Ateacher,10,,,Joshi,%0Aroom,10,,,,303">Download CSV template</a></p><p id="q"></p><div id="log"></div><script>
 const $=i=>document.getElementById(i),E=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
 function show(d){
